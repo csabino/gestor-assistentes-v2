@@ -5,11 +5,13 @@ namespace App\Http\Controllers;
 use App\Models\Assistant;
 use App\Models\Holiday;
 use App\Models\AutomationFollowup;
+use App\Models\OmniResumptionFollowup;
 use App\Models\WaContactName;
 use App\Models\CrawledPage;
 use App\Models\PendingMessageBuffer;
 use App\Models\TestRun;
 use App\Services\TestHarnessService;
+use App\Services\OmniResumptionService;
 use Illuminate\Support\Str;
 use App\Models\Setting;
 use App\Models\Survey;
@@ -4704,6 +4706,139 @@ class AssistantController extends Controller
                 }
             }
         }
+    }
+
+    /**
+     * Retomada de atendimento via Omni: diferente de processFollowupAutomations() (que só olha
+     * silêncio de mensagem no NOSSO webhook), este método detecta quando um chamado fica esperando
+     * resposta do cliente mesmo que o último a falar tenha sido um atendente humano respondendo
+     * direto de dentro do Omni - algo que nunca passa pelo nosso webhook. Isso só é possível porque
+     * um script remoto, mantido pelo próprio cliente dentro do ambiente do Omni/OsTicket (fora
+     * deste servidor), consulta o banco do OsTicket e devolve quem falou por último em cada ticket
+     * aberto. Esse script é deliberadamente burro (só lê e devolve fatos) - toda a regra de negócio
+     * (tentativas, intervalo, mensagens, janela de 24h da Meta) fica aqui.
+     */
+    public function processOmniResumptions(OmniResumptionService $remote): void
+    {
+        $assistantIds = Setting::where('key', 'omni_resumption_enabled')->where('value', '1')->pluck('assistant_id');
+
+        foreach ($assistantIds as $assistantId) {
+            $assistant = Assistant::find($assistantId);
+            if (!$assistant) continue;
+
+            $statusUrl = trim((string) (Setting::where('assistant_id', $assistantId)->where('key', 'omni_resumption_status_url')->value('value') ?? ''));
+            $intervalMinutes = (int) (Setting::where('assistant_id', $assistantId)->where('key', 'omni_resumption_interval_minutes')->value('value') ?? 30);
+            $messages = json_decode(Setting::where('assistant_id', $assistantId)->where('key', 'omni_resumption_messages')->value('value') ?? '[]', true) ?: [];
+            $closingMessage = trim((string) (Setting::where('assistant_id', $assistantId)->where('key', 'omni_resumption_closing_message')->value('value') ?? ''));
+            if ($statusUrl === '' || $intervalMinutes < 1 || empty($messages)) continue;
+
+            $remoteTickets = collect($remote->fetchTicketStatuses($statusUrl))->keyBy('ticket_id');
+
+            // Reconcilia o estado remoto: cliente respondeu (por WhatsApp OU direto no Omni) ->
+            // encerra o rastreio desse ticket; agente/sistema falou por último e ainda não está
+            // rastreado -> arma o relógio agora.
+            foreach ($remoteTickets as $ticketId => $data) {
+                $existing = OmniResumptionFollowup::where('assistant_id', $assistantId)->where('omni_ticket_id', $ticketId)->first();
+
+                if (($data['last_message_sender_type'] ?? null) === 'customer') {
+                    if ($existing) $existing->delete();
+                    continue;
+                }
+
+                if (!$existing) {
+                    OmniResumptionFollowup::create([
+                        'assistant_id' => $assistantId,
+                        'omni_ticket_id' => $ticketId,
+                        'phone_number' => preg_replace('/\D/', '', (string) ($data['phone'] ?? '')),
+                        'send_target' => (string) ($data['phone'] ?? ''),
+                        'contact_name' => $data['contact_name'] ?? null,
+                        'attempts_sent' => 0,
+                        'last_activity_at' => now(),
+                        'customer_last_message_at' => $data['customer_last_message_at'] ?? null,
+                    ]);
+                } else {
+                    $existing->update(['customer_last_message_at' => $data['customer_last_message_at'] ?? $existing->customer_last_message_at]);
+                }
+            }
+
+            $dueFollowups = OmniResumptionFollowup::where('assistant_id', $assistantId)
+                ->where('last_activity_at', '<=', now()->subMinutes($intervalMinutes))
+                ->get();
+
+            foreach ($dueFollowups as $followup) {
+                if ($this->validateBusinessHours(now(), $assistantId)) continue;
+
+                $isMetaOutsideWindow = $assistant->whatsapp_provider === 'meta'
+                    && (!$followup->customer_last_message_at || $followup->customer_last_message_at->lt(now()->subHours(24)));
+
+                if ($followup->attempts_sent < count($messages)) {
+                    $message = trim((string) $messages[$followup->attempts_sent]);
+                    if ($message === '') {
+                        $followup->update(['attempts_sent' => $followup->attempts_sent + 1, 'last_activity_at' => now()]);
+                        continue;
+                    }
+                    $this->dispatchOmniResumptionMessage($assistant, $followup, $message, $isMetaOutsideWindow, $followup->attempts_sent + 1);
+                    $followup->update(['attempts_sent' => $followup->attempts_sent + 1, 'last_activity_at' => now()]);
+                } else {
+                    if ($closingMessage !== '') {
+                        $this->dispatchOmniResumptionMessage($assistant, $followup, $closingMessage, $isMetaOutsideWindow, null);
+                    }
+                    $followup->delete();
+                }
+            }
+        }
+    }
+
+    /**
+     * Manda uma mensagem (tentativa de retomada ou encerramento) do módulo de Retomada via Omni,
+     * já tratando template-ou-texto e registrando no Omni/chat_messages/webhook_logs - mesmo padrão
+     * de processFollowupAutomations(), mas com sendToOmni() na ordem de parâmetro CORRETA
+     * (nomeExibido, telefone), diferente da inconsistência já existente lá (linha ~4677).
+     */
+    private function dispatchOmniResumptionMessage(Assistant $assistant, OmniResumptionFollowup $followup, string $message, bool $isMetaOutsideWindow, ?int $attemptNumber): void
+    {
+        $this->ensureChatMessagesTableExists();
+        $this->ensureWebhookLogTableExists();
+
+        $isTemplate = str_starts_with($message, 'tpl:');
+
+        if ($isMetaOutsideWindow && !$isTemplate) {
+            Log::warning("Retomada Omni: assistente {$assistant->id}, ticket {$followup->omni_ticket_id} está fora da janela de 24h da Meta mas a mensagem configurada não é um template - envio pulado pra evitar rejeição.");
+            return;
+        }
+
+        $displayName = $followup->contact_name ?: 'Cliente';
+
+        if ($isTemplate) {
+            [, $templateName, $templateLanguage, $hasVariable] = array_pad(explode(':', $message, 4), 4, '');
+            $clientName = $hasVariable === '1' ? $displayName : null;
+            $waResult = $this->sendWhatsappTemplate($assistant, $followup->send_target, $templateName, $templateLanguage ?: 'pt_BR', $clientName);
+            $logMessage = "[Template: {$templateName} ({$templateLanguage})]" . ($clientName ? " nome={$clientName}" : '');
+        } else {
+            $waResult = $this->sendWhatsappMessage($assistant, $followup->send_target, $message);
+            $logMessage = $message;
+        }
+
+        $this->sendToOmni($logMessage, $displayName, 'output', $followup->send_target, $assistant->id);
+
+        $nowFormatted = now()->setTimezone($this->getTimezone($assistant->id))->toDateTimeString();
+        $attemptLabel = $attemptNumber ? "[RETOMADA {$attemptNumber}]" : '[ENCERRAMENTO]';
+
+        DB::table('chat_messages')->insert([
+            'assistant_id' => $assistant->id, 'phone_number' => $followup->phone_number, 'protocol' => null,
+            'role' => 'assistant', 'content' => $logMessage, 'created_at' => $nowFormatted, 'updated_at' => $nowFormatted,
+        ]);
+        DB::table('webhook_logs')->insert([
+            'assistant_id' => $assistant->id,
+            'sender' => substr($followup->phone_number, 0, 255),
+            'user_message' => '[RETOMADA OMNI] ticket ' . $followup->omni_ticket_id . ' sem resposta do cliente',
+            'ai_reply' => $attemptLabel . ' ' . $logMessage,
+            'wa_send_result' => json_encode($waResult, JSON_INVALID_UTF8_IGNORE),
+            'raw_snippet' => null,
+            'timestamp' => $nowFormatted,
+            'created_at' => $nowFormatted,
+            'updated_at' => $nowFormatted,
+        ]);
     }
 
     /**

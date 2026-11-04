@@ -15,6 +15,7 @@ use App\Http\Controllers\SurveyController;
 use App\Http\Controllers\AutomationController;
 use App\Http\Controllers\TesterController;
 use App\Http\Controllers\BroadcastingController;
+use App\Http\Controllers\OmniResumptionController;
 
 // Webhook do WhatsApp: chamado pelo provedor externo (Evolution/UazAPI), sem sessão de navegador.
 // A UazAPI (uazapiGO) acrescenta um sufixo com o tipo de evento na URL configurada
@@ -70,6 +71,19 @@ Route::get('/cron/broadcasting-dispatch/{secret}', function (string $secret) {
     return response()->json(['status' => 'ok', 'result' => $result]);
 })->withoutMiddleware([\Illuminate\Foundation\Http\Middleware\VerifyCsrfToken::class]);
 
+// Retomada de atendimento via Omni: mesmo padrão das rotas de cron acima (serviço externo chamando
+// a cada poucos minutos, protegida por segredo na URL) - cada hit consulta o estado dos tickets no
+// script remoto do Omni/OsTicket (fora deste servidor, mantido pelo cliente) e decide e manda as
+// mensagens de retomada daqui mesmo. Configure OMNI_RESUMPTION_CRON_SECRET no .env.
+Route::get('/cron/omni-resumption/{secret}', function (string $secret) {
+    $expected = env('OMNI_RESUMPTION_CRON_SECRET', '');
+    if (empty($expected) || !hash_equals($expected, $secret)) {
+        abort(404);
+    }
+    app(AssistantController::class)->processOmniResumptions(app(\App\Services\OmniResumptionService::class));
+    return response()->json(['status' => 'ok']);
+})->withoutMiddleware([\Illuminate\Foundation\Http\Middleware\VerifyCsrfToken::class]);
+
 // Encaminhamento para o sistema Omni: endpoint público chamado por integração externa.
 Route::post('/omni/send', [OmniController::class, 'forwardToOmni'])
     ->withoutMiddleware([\Illuminate\Foundation\Http\Middleware\VerifyCsrfToken::class]);
@@ -104,6 +118,7 @@ Route::middleware('auth')->group(function () {
         if ($request->input('view') === 'automation') return app(AutomationController::class)->handle($request);
         if ($request->input('view') === 'tester') return app(TesterController::class)->handle($request);
         if ($request->input('view') === 'broadcasting') return app(BroadcastingController::class)->handle($request);
+        if ($request->input('view') === 'omni-resumption') return app(OmniResumptionController::class)->handle($request);
 
         return app(AssistantController::class)->index($request);
     });

@@ -1205,6 +1205,22 @@
                             </span>
                             <span class="font-bold text-gray-800 text-sm">Automação</span>
                         </a>
+
+                        @php
+                            $omniIntegrationConfigured = trim((string) \App\Models\Setting::where('assistant_id', $configuring->id)
+                                ->where('key', 'omni_webhook_url')->value('value')) !== '';
+                        @endphp
+                        <a href="{{ $omniIntegrationConfigured ? '/?view=omni-resumption&assistant_id=' . $configuring->id : '#' }}"
+                           @if(!$omniIntegrationConfigured) @click.prevent="alertModal('Configure a URL do Webhook Omni em Configurações Avançadas primeiro.')" @endif
+                           class="bg-white p-5 rounded-xl shadow-sm border border-gray-200 hover:border-indigo-300 hover:shadow-md transition flex flex-col items-center text-center gap-2 {{ $omniIntegrationConfigured ? '' : 'opacity-60' }}">
+                            <span class="w-11 h-11 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center relative">
+                                <svg class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor">
+                                    <path stroke-linecap="round" stroke-linejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0l3.181 3.183a8.25 8.25 0 0013.803-3.7M4.031 9.865a8.25 8.25 0 0113.803-3.7l3.181 3.182m0-4.991v4.99" />
+                                </svg>
+                                <span class="absolute -top-0.5 -right-0.5 w-3.5 h-3.5 rounded-full border-2 border-white {{ $omniIntegrationConfigured ? 'bg-emerald-500' : 'bg-red-500' }}"></span>
+                            </span>
+                            <span class="font-bold text-gray-800 text-sm">Retomada via Omni</span>
+                        </a>
                     </div>
 
                     <!-- MODAL PERSONALIDADE E PROMPT -->
