@@ -6,12 +6,14 @@ use App\Models\Assistant;
 use App\Models\Holiday;
 use App\Models\AutomationFollowup;
 use App\Models\OmniResumptionFollowup;
+use App\Models\VoiceCall;
 use App\Models\WaContactName;
 use App\Models\CrawledPage;
 use App\Models\PendingMessageBuffer;
 use App\Models\TestRun;
 use App\Services\TestHarnessService;
 use App\Services\OmniResumptionService;
+use App\Services\LiveKitConnectorService;
 use Illuminate\Support\Str;
 use App\Models\Setting;
 use App\Models\Survey;
@@ -781,6 +783,7 @@ class AssistantController extends Controller
         if ($request->isMethod('post') && $request->input('action') === 'meta_add_phone_number') return $this->addMetaPhoneNumber($request);
         if ($request->isMethod('post') && $request->input('action') === 'meta_request_code') return $this->requestMetaVerificationCode($request);
         if ($request->isMethod('post') && $request->input('action') === 'meta_verify_code') return $this->verifyMetaCode($request);
+        if ($request->isMethod('post') && $request->input('action') === 'meta_enable_calling') return $this->enableMetaCalling($request);
 
         if ($request->isMethod('post') && $request->input('action') === 'map_site') return $this->mapSite($request);
         if ($request->isMethod('post') && $request->input('action') === 'scrape_single_url') return $this->scrapeSingleUrl($request);
@@ -1686,10 +1689,44 @@ class AssistantController extends Controller
     }
 
     /**
+     * Habilita o recebimento de ligacoes de voz no numero Meta do assistente
+     * (POST /{phone_number_id}/settings com calling.status=ENABLED) - passo manual
+     * exigido pela Meta por numero, antes de qualquer chamada chegar no webhook de calls.
+     */
+    private function enableMetaCalling(Request $request)
+    {
+        $request->validate(['assistant_id' => 'required|exists:assistants,id']);
+        $assistant = Assistant::findOrFail($request->input('assistant_id'));
+
+        if ($assistant->whatsapp_provider !== 'meta' || empty($assistant->whatsapp_instance) || empty($assistant->whatsapp_token)) {
+            return response()->json(['success' => false, 'message' => 'Este assistente não está conectado a um número oficial da Meta.'], 422);
+        }
+
+        try {
+            $response = Http::withToken($assistant->whatsapp_token)
+                ->post("https://graph.facebook.com/v21.0/{$assistant->whatsapp_instance}/settings", [
+                    'calling' => ['status' => 'ENABLED'],
+                ]);
+
+            if (!$response->successful()) {
+                Log::error('Erro ao habilitar chamadas de voz (Meta): ' . $response->body());
+                return response()->json(['success' => false, 'message' => $response->json('error.error_user_msg') ?? $response->json('error.message') ?? 'Não foi possível habilitar as chamadas.'], 422);
+            }
+
+            return response()->json(['success' => true]);
+        } catch (\Throwable $e) {
+            Log::error('Exceção ao habilitar chamadas de voz (Meta): ' . $e->getMessage());
+            return response()->json(['success' => false, 'message' => 'Erro ao habilitar chamadas: ' . $e->getMessage()], 500);
+        }
+    }
+
+    /**
      * Webhook unico do App inteiro na Meta (nao tem um por assistente como a UazAPI) - GET e o
      * handshake de verificacao (uma vez, quando voce configura/troca a URL no painel da Meta);
      * POST e mensagem de verdade, roteada pro assistente certo via phone_number_id do payload
-     * e entao delegada pro webhook() ja existente (mesma pipeline de IA/resposta de sempre).
+     * e entao delegada pro webhook() ja existente (mesma pipeline de IA/resposta de sempre) - OU,
+     * se o payload trouxer "calls" em vez de "messages" (evento da Calling API da Meta), delegada
+     * pro handleMetaCallEvent() (modulo de chamada de voz via LiveKit).
      */
     public function webhookMeta(Request $request)
     {
@@ -1716,7 +1753,93 @@ class AssistantController extends Controller
             return response()->json(['status' => 'ignored_unknown_number']);
         }
 
+        if ($request->filled('entry.0.changes.0.value.calls')) {
+            return $this->handleMetaCallEvent($request, $assistant);
+        }
+
         return $this->webhook($request, $assistant->id);
+    }
+
+    /**
+     * Trata eventos da Calling API da Meta ("calls" no payload do webhook, em vez de
+     * "messages") - modulo de Chamada de Voz via LiveKit (Fase 1: so conecta a ligacao
+     * a uma sala com um agente minimo, sem IA de verdade ainda).
+     */
+    private function handleMetaCallEvent(Request $request, Assistant $assistant)
+    {
+        $call = $request->input('entry.0.changes.0.value.calls.0', []);
+        $callId = $call['id'] ?? null;
+        $eventType = $call['event'] ?? null;
+
+        if (!$callId || !$eventType) {
+            return response()->json(['status' => 'ignored_no_call_id']);
+        }
+
+        if ($eventType === 'connect') {
+            $dedupKey = 'voice_call_connect_' . md5((string) $callId);
+            if (!Cache::add($dedupKey, true, now()->addHours(24))) {
+                return response()->json(['status' => 'duplicate_ignored']);
+            }
+
+            $callingEnabled = Setting::where('assistant_id', $assistant->id)->where('key', 'voice_calling_enabled')->value('value') === '1';
+            if (!$callingEnabled) {
+                Log::info("Chamada de voz recebida mas o módulo está desligado pro assistente {$assistant->id} (call_id={$callId}).");
+                return response()->json(['status' => 'ignored_voice_calling_disabled']);
+            }
+
+            $rawFrom = $call['from'] ?? 'desconhecido';
+            $cleanFrom = preg_replace('/[^0-9]/', '', (string) $rawFrom);
+
+            VoiceCall::create([
+                'assistant_id' => $assistant->id,
+                'meta_call_id' => $callId,
+                'phone_number' => $cleanFrom,
+                'send_target' => $cleanFrom,
+                'status' => 'connecting',
+                'started_at' => now(),
+            ]);
+
+            $sdpOffer = [
+                'type' => $call['session']['sdp_type'] ?? 'offer',
+                'sdp' => $call['session']['sdp'] ?? '',
+            ];
+
+            $roomName = app(LiveKitConnectorService::class)->acceptWhatsAppCall(
+                $callId,
+                $sdpOffer,
+                $assistant->whatsapp_instance,
+                $assistant->whatsapp_token,
+                'voice-poc-agent',
+                ['assistant_id' => $assistant->id, 'phone_number' => $cleanFrom]
+            );
+
+            if (!$roomName) {
+                VoiceCall::where('meta_call_id', $callId)->update(['status' => 'failed']);
+                Log::error("Falha ao aceitar chamada de voz via LiveKit (call_id={$callId}, assistant_id={$assistant->id}).");
+                return response()->json(['status' => 'liveKit_accept_failed']);
+            }
+
+            VoiceCall::where('meta_call_id', $callId)->update(['status' => 'active', 'livekit_room_name' => $roomName]);
+            return response()->json(['status' => 'call_accepted', 'room_name' => $roomName]);
+        }
+
+        if ($eventType === 'terminate') {
+            $voiceCall = VoiceCall::where('meta_call_id', $callId)->first();
+            if (!$voiceCall) {
+                return response()->json(['status' => 'ignored_unknown_call']);
+            }
+
+            app(LiveKitConnectorService::class)->disconnectWhatsAppCall($callId, $assistant->whatsapp_token);
+
+            $voiceCall->ended_at = now();
+            $voiceCall->duration_seconds = $voiceCall->started_at ? $voiceCall->started_at->diffInSeconds($voiceCall->ended_at) : null;
+            $voiceCall->status = 'completed';
+            $voiceCall->save();
+
+            return response()->json(['status' => 'call_terminated']);
+        }
+
+        return response()->json(['status' => 'ignored_event_type', 'event' => $eventType]);
     }
 
     private function mapSite(Request $request)

@@ -16,6 +16,7 @@ use App\Http\Controllers\AutomationController;
 use App\Http\Controllers\TesterController;
 use App\Http\Controllers\BroadcastingController;
 use App\Http\Controllers\OmniResumptionController;
+use App\Http\Controllers\VoiceCallController;
 
 // Webhook do WhatsApp: chamado pelo provedor externo (Evolution/UazAPI), sem sessão de navegador.
 // A UazAPI (uazapiGO) acrescenta um sufixo com o tipo de evento na URL configurada
@@ -119,6 +120,7 @@ Route::middleware('auth')->group(function () {
         if ($request->input('view') === 'tester') return app(TesterController::class)->handle($request);
         if ($request->input('view') === 'broadcasting') return app(BroadcastingController::class)->handle($request);
         if ($request->input('view') === 'omni-resumption') return app(OmniResumptionController::class)->handle($request);
+        if ($request->input('view') === 'voice-calling') return app(VoiceCallController::class)->handle($request);
 
         return app(AssistantController::class)->index($request);
     });
