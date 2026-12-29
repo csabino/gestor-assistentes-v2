@@ -99,6 +99,10 @@ class SettingController extends Controller
         $businessHoursEnd = Setting::where('assistant_id', $assistantId)->where('key', 'business_hours_end')->value('value') ?? '17:00';
         $businessBlockWeekends = Setting::where('assistant_id', $assistantId)->where('key', 'business_block_weekends')->value('value') ?? '1';
 
+        // Avatar exibido no cabeçalho do chat do site (e, futuramente, no plugin de WordPress)
+        $chatAvatarPath = Setting::where('assistant_id', $assistantId)->where('key', 'chat_avatar_path')->value('value');
+        $chatAvatarUrl = $chatAvatarPath ? '/files/' . $chatAvatarPath : null;
+
         // Carrega departamentos cadastrados no sistema
         $departments = DB::table('departments')->get();
 
@@ -124,6 +128,7 @@ class SettingController extends Controller
             'businessHoursStart',
             'businessHoursEnd',
             'businessBlockWeekends',
+            'chatAvatarUrl',
             'departments',
             'currentView', 
             'assistant'
@@ -149,6 +154,8 @@ class SettingController extends Controller
             'business_hours_start' => 'required|date_format:H:i',
             'business_hours_end' => 'required|date_format:H:i',
             'business_block_weekends' => 'nullable|in:0,1',
+            'chat_avatar' => 'nullable|image|max:2048',
+            'remove_chat_avatar' => 'nullable|in:0,1',
         ]);
 
         $assistantId = $request->input('assistant_id');
@@ -235,6 +242,18 @@ class SettingController extends Controller
             ['assistant_id' => $assistantId, 'key' => 'business_block_weekends'],
             ['value' => $request->boolean('business_block_weekends') ? '1' : '0']
         );
+
+        if ($request->hasFile('chat_avatar')) {
+            Setting::updateOrCreate(
+                ['assistant_id' => $assistantId, 'key' => 'chat_avatar_path'],
+                ['value' => $request->file('chat_avatar')->store('chat-avatars', 'public')]
+            );
+        } elseif ($request->boolean('remove_chat_avatar')) {
+            Setting::updateOrCreate(
+                ['assistant_id' => $assistantId, 'key' => 'chat_avatar_path'],
+                ['value' => null]
+            );
+        }
 
         if ($request->expectsJson()) {
             return response()->json(['success' => true, 'message' => 'Configurações atualizadas!']);

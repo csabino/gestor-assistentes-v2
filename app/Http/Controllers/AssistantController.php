@@ -2852,7 +2852,9 @@ class AssistantController extends Controller
     {
         $this->configureTimezone($id);
         $assistant = Assistant::findOrFail($id);
-        return view('assistants.chat', compact('assistant'));
+        $chatAvatarPath = Setting::where('assistant_id', $id)->where('key', 'chat_avatar_path')->value('value');
+        $chatAvatarUrl = $chatAvatarPath ? '/files/' . $chatAvatarPath : null;
+        return view('assistants.chat', compact('assistant', 'chatAvatarUrl'));
     }
 
     public function chatWidgetSend(Request $request, $id)

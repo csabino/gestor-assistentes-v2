@@ -10,11 +10,14 @@
                 schedulingModalOpen: false,
                 googleModalOpen: false,
                 attachmentsModalOpen: false,
+                chatModalOpen: false,
                 snapTimezone: '',
                 snapWebhook: '',
                 snapScheduling: '',
                 snapGoogle: '',
                 snapAttachments: '',
+                snapChat: '',
+                chatAvatarRemoved: false,
                 saving: false,
                 savingHoliday: false,
                 newHolidayName: '',
@@ -57,6 +60,7 @@
                                 if (this.schedulingModalOpen) this.snapScheduling = this.snapshotForm(document.getElementById('schedulingModalBody'));
                                 if (this.googleModalOpen) this.snapGoogle = this.snapshotForm(document.getElementById('googleModalBody'));
                                 if (this.attachmentsModalOpen) this.snapAttachments = this.snapshotForm(document.getElementById('attachmentsModalBody'));
+                                if (this.chatModalOpen) this.snapChat = this.snapshotForm(document.getElementById('chatModalBody'));
                             }
                             Alpine.store('toast').show(data.message || 'Configurações atualizadas!', res.ok ? 'success' : 'error');
                         }
@@ -141,11 +145,13 @@
                     if (saved === 'scheduling') this.openModal('schedulingModalOpen', 'schedulingModalBody', 'snapScheduling');
                     if (saved === 'google') this.openModal('googleModalOpen', 'googleModalBody', 'snapGoogle');
                     if (saved === 'attachments') this.openModal('attachmentsModalOpen', 'attachmentsModalBody', 'snapAttachments');
+                    if (saved === 'chat') this.openModal('chatModalOpen', 'chatModalBody', 'snapChat');
                     this.$watch('timezoneModalOpen', v => this.persistOpenModal('timezone', v));
                     this.$watch('webhookModalOpen', v => this.persistOpenModal('webhook', v));
                     this.$watch('schedulingModalOpen', v => this.persistOpenModal('scheduling', v));
                     this.$watch('googleModalOpen', v => this.persistOpenModal('google', v));
                     this.$watch('attachmentsModalOpen', v => this.persistOpenModal('attachments', v));
+                    this.$watch('chatModalOpen', v => this.persistOpenModal('chat', v));
                 },
 
                 snapshotForm(root) {
@@ -154,6 +160,22 @@
                         if (el.type === 'checkbox' || el.type === 'radio') return el.name + '=' + el.checked;
                         return (el.name || el.id) + '=' + el.value;
                     }).join('&');
+                },
+
+                previewChatAvatar(input) {
+                    const file = input.files && input.files[0];
+                    if (!file) return;
+                    this.chatAvatarRemoved = false;
+                    document.getElementById('chatAvatarPreviewImg').src = URL.createObjectURL(file);
+                    document.getElementById('chatAvatarPreviewImg').classList.remove('hidden');
+                    document.getElementById('chatAvatarPlaceholder').classList.add('hidden');
+                },
+
+                removeChatAvatar() {
+                    this.chatAvatarRemoved = true;
+                    document.getElementById('chat_avatar_input').value = '';
+                    document.getElementById('chatAvatarPreviewImg').classList.add('hidden');
+                    document.getElementById('chatAvatarPlaceholder').classList.remove('hidden');
                 },
 
                 openModal(prop, rootId, snapKey) {
@@ -239,6 +261,13 @@
                             <span class="absolute -top-2 -right-4 bg-white border border-gray-200 rounded-full px-1.5 py-0.5 text-[9px] font-bold text-indigo-600 shadow-sm whitespace-nowrap">{{ $maxFileSize ?? '4' }} MB</span>
                         </span>
                         <span class="font-bold text-gray-800 text-sm">Controle de Anexos</span>
+                    </button>
+
+                    <button type="button" @click="openModal('chatModalOpen', 'chatModalBody', 'snapChat')" class="w-full sm:w-72 bg-white p-5 rounded-xl shadow-sm border border-gray-200 hover:border-indigo-300 hover:shadow-md transition flex flex-col items-center text-center gap-2">
+                        <span class="w-11 h-11 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center relative">
+                            <svg class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M8.625 12a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0H8.25m4.125 0a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0H12m4.125 0a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0h-.375M21 12c0 4.556-4.03 8.25-9 8.25a9.764 9.764 0 01-2.555-.337A5.972 5.972 0 015.41 20.97a5.969 5.969 0 01-.474-.065 4.48 4.48 0 00.978-2.025c.09-.457-.133-.901-.467-1.226C3.93 16.178 3 14.189 3 12c0-4.556 4.03-8.25 9-8.25s9 3.694 9 8.25z" /></svg>
+                        </span>
+                        <span class="font-bold text-gray-800 text-sm">Chat</span>
                     </button>
                 </div>
 
@@ -601,6 +630,48 @@
                                     </div>
                                 </div>
                             </div>
+                        </div>
+                        <div class="flex justify-end p-4 border-t border-gray-100 shrink-0">
+                            <button type="button" @click="saveSettings()" :disabled="saving" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-6 rounded-lg shadow-md transition text-sm flex items-center gap-2">
+                                <svg x-show="!saving" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor" class="w-4 h-4"><path stroke-linecap="round" stroke-linejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>
+                                <span x-show="saving" class="inline-block animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent"></span>
+                                <span x-text="saving ? 'Salvando...' : 'Salvar'"></span>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- MODAL CHAT -->
+                <div x-show="chatModalOpen" x-cloak x-transition class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4">
+                    <div @click.away="if (!$store.alertDialog.visible && !$store.confirmDialog.visible) chatModalOpen = false" class="bg-white rounded-xl shadow-2xl max-w-lg w-full max-h-[85vh] flex flex-col relative border border-slate-200">
+                        <div class="flex items-center justify-between p-5 border-b border-gray-100 shrink-0">
+                            <h3 class="text-base font-bold text-gray-800 flex items-center gap-2">
+                                <svg class="w-5 h-5 text-indigo-500 shrink-0" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M8.625 12a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0H8.25m4.125 0a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0H12m4.125 0a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0h-.375M21 12c0 4.556-4.03 8.25-9 8.25a9.764 9.764 0 01-2.555-.337A5.972 5.972 0 015.41 20.97a5.969 5.969 0 01-.474-.065 4.48 4.48 0 00.978-2.025c.09-.457-.133-.901-.467-1.226C3.93 16.178 3 14.189 3 12c0-4.556 4.03-8.25 9-8.25s9 3.694 9 8.25z" /></svg>
+                                Chat
+                            </h3>
+                            <button type="button" @click="confirmCloseModal('chatModalOpen', 'chatModalBody', 'snapChat', 'chat')" class="text-gray-400 hover:text-gray-600">
+                                <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" /></svg>
+                            </button>
+                        </div>
+                        <div id="chatModalBody" class="flex-1 min-h-0 overflow-auto p-5 space-y-3">
+                            <label class="block text-xs font-semibold text-gray-700">Avatar do Chat</label>
+                            <p class="text-xs text-gray-400 leading-relaxed">Aparece ao lado do nome do assistente no widget de chat do site (e, futuramente, no plugin de WordPress).</p>
+                            <div class="flex items-center gap-4 mt-2">
+                                <div class="w-16 h-16 rounded-full border border-gray-200 bg-gray-50 flex items-center justify-center overflow-hidden shrink-0">
+                                    <img id="chatAvatarPreviewImg" src="{{ $chatAvatarUrl ?? '' }}" class="w-full h-full object-cover {{ $chatAvatarUrl ? '' : 'hidden' }}">
+                                    <svg id="chatAvatarPlaceholder" class="w-8 h-8 text-gray-300 {{ $chatAvatarUrl ? 'hidden' : '' }}" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M15.75 6a3.75 3.75 0 11-7.5 0 3.75 3.75 0 017.5 0zM4.501 20.118a7.5 7.5 0 0114.998 0A17.933 17.933 0 0112 21.75c-2.676 0-5.216-.584-7.499-1.632z" /></svg>
+                                </div>
+                                <div class="flex flex-col gap-2">
+                                    <label class="cursor-pointer bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-semibold px-3 py-2 rounded-lg transition inline-flex items-center gap-1.5 w-fit">
+                                        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M12 16.5V9.75m0 0l-3.75 3.75M12 9.75l3.75 3.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
+                                        Escolher imagem
+                                        <input type="file" id="chat_avatar_input" form="settingsForm" name="chat_avatar" accept="image/*" class="hidden" @change="previewChatAvatar($event.target)">
+                                    </label>
+                                    <button type="button" @click="removeChatAvatar()" class="text-xs font-semibold text-red-500 hover:text-red-700 transition w-fit text-left">Remover avatar</button>
+                                </div>
+                            </div>
+                            <input type="hidden" form="settingsForm" name="remove_chat_avatar" :value="chatAvatarRemoved ? '1' : '0'">
+                            <p class="text-[10px] text-gray-400 mt-1">PNG, JPG ou WEBP, até 2 MB. Recomendado: imagem quadrada.</p>
                         </div>
                         <div class="flex justify-end p-4 border-t border-gray-100 shrink-0">
                             <button type="button" @click="saveSettings()" :disabled="saving" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-6 rounded-lg shadow-md transition text-sm flex items-center gap-2">
