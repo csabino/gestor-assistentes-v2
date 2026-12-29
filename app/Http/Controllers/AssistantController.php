@@ -619,8 +619,16 @@ class AssistantController extends Controller
                 if (!empty($rawAdd)) $additionalEmails = array_map('trim', explode(',', $rawAdd));
             }
 
-            if (!$deptName || !$startDateTimeStr || !$clientEmail) {
+            if (!$deptName || !$startDateTimeStr) {
                 return trim(preg_replace('/\[AGENDAR_REUNIAO:.*?\]/s', '', $aiReply));
+            }
+
+            // E-mail é obrigatório pra confirmar de verdade (é pra onde vai o convite do Google
+            // Calendar) - sem isso a IA já chegou a "confirmar" a reunião sem nunca ter pedido o
+            // e-mail do cliente. Em vez de silenciosamente descartar a tag, avisa e pede o e-mail.
+            if (!$clientEmail || !filter_var($clientEmail, FILTER_VALIDATE_EMAIL)) {
+                $msg = "\n\n📧 Antes de confirmar, preciso do seu e-mail para enviar o convite da reunião. Qual é?";
+                return trim(preg_replace('/\[AGENDAR_REUNIAO:.*?\]/s', $msg, $aiReply));
             }
 
             try {
@@ -2517,20 +2525,25 @@ class AssistantController extends Controller
         ];
         $diaPt = $diasSemana[$now->format('l')] ?? $now->format('l');
 
+        $tomorrow = $now->copy()->addDay();
+        $diaPtTomorrow = $diasSemana[$tomorrow->format('l')] ?? $tomorrow->format('l');
+
         $prompt = "===============================================\n";
         $prompt .= "CONTEXTO TEMPORAL DO SISTEMA (OBRIGATÓRIO):\n";
-        $prompt .= "• Data e Hora Atual: " . $now->format('d/m/Y \à\s H:i:s') . " ({$diaPt})\n";
-        $prompt .= "• Data Formato ISO: " . $now->format('Y-m-d') . "\n";
+        $prompt .= "• HOJE é: " . $now->format('d/m/Y') . " ({$diaPt}) - Hora atual: " . $now->format('H:i:s') . "\n";
+        $prompt .= "• AMANHÃ é: " . $tomorrow->format('d/m/Y') . " ({$diaPtTomorrow})\n";
+        $prompt .= "• Data Formato ISO de hoje: " . $now->format('Y-m-d') . "\n";
         $prompt .= "• Ano Corrente: " . $now->year . "\n";
         // Calendário pronto dos próximos dias: NÃO calcule de cabeça em que dia da semana cai uma
         // data (é um erro comum e recorrente) - sempre consulte esta lista antes de responder algo
         // como "próxima segunda", "quinta que vem" etc.
-        $prompt .= "• Calendário dos próximos 14 dias (use para responder \"próxima segunda\", \"quinta que vem\" etc. - NUNCA calcule de cabeça):\n";
+        $prompt .= "• Calendário dos próximos 14 dias (use para responder \"amanhã\", \"próxima segunda\", \"quinta que vem\" etc. - NUNCA calcule de cabeça, SEMPRE confira nesta lista):\n";
         for ($i = 1; $i <= 14; $i++) {
             $futureDay = $now->copy()->addDays($i);
             $futureDiaPt = $diasSemana[$futureDay->format('l')] ?? $futureDay->format('l');
             $prompt .= "   " . $futureDay->format('d/m/Y') . " = {$futureDiaPt}\n";
         }
+        $prompt .= "Se o cliente pedir uma data além desses 14 dias citando um dia da semana (ex: \"daqui a um mês, numa terça\"), NÃO tente calcular ou confirmar o dia da semana de cabeça - peça pra ele confirmar a data exata (dia/mês), sem afirmar se ela corresponde ou não ao dia da semana citado.\n";
         $prompt .= "===============================================\n\n";
 
         // 0. MÓDULO DE PESQUISAS DE OPINIÃO (SE HOUVER PESQUISA ATIVA). A IA NÃO decide mais nada
@@ -2600,7 +2613,7 @@ class AssistantController extends Controller
                 foreach ($depts as $d) {
                     $prompt .= "• Setor: {$d->name}\n";
                 }
-                $prompt .= "\nHORÁRIO DE ATENDIMENTO: reuniões só podem ser marcadas das {$businessHoursStart} às {$businessHoursEnd}" . ($blockWeekends ? ", de segunda a sexta (não atendemos aos sábados e domingos)" : "") . ". Se o cliente pedir um horário fora dessa janela, avise educadamente ANTES de tentar verificar a agenda, e peça outro dia/horário dentro do expediente.\n";
+                $prompt .= "\nHORÁRIO DE ATENDIMENTO: reuniões só podem ser marcadas das {$businessHoursStart} às {$businessHoursEnd}" . ($blockWeekends ? ", de segunda a sexta (não atendemos aos sábados e domingos)" : "") . ". Se o cliente pedir um horário fora dessa janela (comparando só a HORA, ex: antes das {$businessHoursStart} ou depois das {$businessHoursEnd}), avise educadamente ANTES de tentar verificar a agenda, e peça outro horário dentro do expediente.\n";
 
                 $holidays = Holiday::where('assistant_id', $assistant->id)->orderBy('date')->get();
                 if ($holidays->isNotEmpty()) {
@@ -2608,7 +2621,7 @@ class AssistantController extends Controller
                     foreach ($holidays as $h) {
                         $prompt .= "• " . ($h->is_recurring ? $h->date->format('d/m') . " (todo ano)" : $h->date->format('d/m/Y')) . " - {$h->name}\n";
                     }
-                    $prompt .= "Se o cliente pedir um desses dias, avise educadamente ANTES de tentar verificar a agenda, e peça outro dia.\n";
+                    $prompt .= "IMPORTANTE SOBRE FERIADOS E FINS DE SEMANA: NUNCA decida sozinha, de cabeça, se uma data cai num feriado, sábado ou domingo - calcular isso errado é um erro comum. A verificação real é feita pelo SISTEMA, automaticamente, ao processar as tags [VERIFICAR_AGENDA] ou [AGENDAR_REUNIAO]: se a data proposta realmente for feriado/fim de semana, o sistema substitui sua mensagem pelo aviso correto na hora. Por isso, SEMPRE emita a tag de verificação para qualquer data que o cliente propuser, mesmo que você ache que pode ser feriado ou fim de semana - nunca recuse ou avise por conta própria antes de checar.\n";
                 }
 
                 if ($defaultDept) {
@@ -2637,7 +2650,8 @@ class AssistantController extends Controller
                 $prompt .= "Emita no final da mensagem: [VERIFICAR_AGENDA: departamento=\"NOME_DO_SETOR\", data_hora=\"YYYY-MM-DD HH:MM:SS\"]\n\n";
 
                 $prompt .= "2. FINALIZAÇÃO DO AGENDAMENTO - REGRA ABSOLUTA, SEM EXCEÇÃO:\n";
-                $prompt .= "No exato momento em que o cliente confirmar que NÃO há mais e-mails/convidados a adicionar (ex: responder \"não\", \"pode ser só eu\", \"sem mais ninguém\", etc.), você é OBRIGADA a emitir a tag abaixo NA MESMA MENSAGEM DE RESPOSTA - nunca deixe pra depois, nunca pule essa etapa, e NUNCA diga que a reunião foi agendada/confirmada sem emitir essa tag: é ela que aciona o sistema que realmente cria o evento e manda os convites. Se você disser \"confirmado\" sem emitir a tag, NENHUM convite é enviado e o cliente fica sem reunião de verdade.\n";
+                $prompt .= "O e-mail do cliente é OBRIGATÓRIO antes de emitir esta tag - é pra ele que vai o convite real do Google Calendar. NUNCA invente, suponha ou deixe em branco o e-mail - se o cliente ainda não informou um e-mail de verdade nesta conversa, pergunte por ele ANTES de emitir a tag, e só emita depois que ele responder.\n";
+                $prompt .= "No exato momento em que o cliente confirmar que NÃO há mais e-mails/convidados a adicionar (ex: responder \"não\", \"pode ser só eu\", \"sem mais ninguém\", etc.), e você já tiver o e-mail dele, você é OBRIGADA a emitir a tag abaixo NA MESMA MENSAGEM DE RESPOSTA - nunca deixe pra depois, nunca pule essa etapa, e NUNCA diga que a reunião foi agendada/confirmada sem emitir essa tag: é ela que aciona o sistema que realmente cria o evento e manda os convites. Se você disser \"confirmado\" sem emitir a tag, NENHUM convite é enviado e o cliente fica sem reunião de verdade.\n";
                 $prompt .= "Emita no final da mensagem: [AGENDAR_REUNIAO: departamento=\"NOME_DO_SETOR\", data_hora_inicio=\"YYYY-MM-DD HH:MM:SS\", email_cliente=\"email@cliente.com\", emails_adicionais=\"email1@...,email2@...\"]\n";
                 $prompt .= "O sistema, ao processar essa tag, substitui automaticamente sua mensagem pelo resumo real da reunião (com atendente, setor, data e confirmação de convites enviados) - você não precisa escrever esse resumo você mesma, só precisa garantir que a tag seja emitida nesse momento exato.\n\n";
 
@@ -4555,12 +4569,12 @@ class AssistantController extends Controller
     private function getMainMenuChoices(): array
     {
         return [
-            'Conhecer ou contratar as soluções da InHouse|vendas|Vendas',
-            'Sou Cliente|suporte|Suporte / Pós-venda',
-            'Trabalhe Conosco|vagas|Vagas e Recrutamento',
-            'Fornecedores|fornecedores|Oferecer produtos/serviços',
-            'Agendar uma Reunião|agendar',
-            'Outros Assuntos|outros',
+            'Conhecer ou contratar as soluções da InHouse|vendas|Quero saber mais ou contratar os serviços de atendimento/BPO da InHouse',
+            'Sou Cliente|suporte|Já sou cliente e preciso de suporte ou atendimento pós-venda',
+            'Trabalhe Conosco|vagas|Quero me candidatar a uma vaga de emprego na InHouse',
+            'Fornecedores|fornecedores|Quero oferecer meus produtos ou serviços para a InHouse',
+            'Agendar uma Reunião|agendar|Marcar uma reunião com nosso time comercial ou de atendimento',
+            'Outros Assuntos|outros|Qualquer outro assunto que não se encaixe nas opções acima',
         ];
     }
 
