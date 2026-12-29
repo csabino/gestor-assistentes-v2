@@ -28,7 +28,7 @@
         : 'linear-gradient(135deg, #4338ca, #4f46e5 50%, #6366f1)';
 @endphp
 <body class="h-full flex items-center justify-center p-0 sm:p-6 bg-cover bg-center" style="background-image: {{ $chatBgImage }};">
-    <div id="chat-widget-box" class="bg-gray-100 text-slate-800 w-full h-full sm:h-[85vh] sm:max-h-[720px] sm:max-w-2xl flex flex-col overflow-hidden sm:rounded-2xl shadow-2xl">
+    <div id="chat-widget-box" class="bg-gray-100 text-slate-800 w-full h-full sm:h-[85vh] sm:max-h-[720px] sm:max-w-[540px] flex flex-col overflow-hidden sm:rounded-2xl shadow-2xl">
     <!-- HEADER FIXO -->
     <header class="shrink-0 p-4 bg-white border-b border-gray-200 shadow-sm flex justify-between items-center z-10">
         <h1 class="text-base font-bold text-indigo-600 truncate">Chat com {{ $assistant->name }}</h1>

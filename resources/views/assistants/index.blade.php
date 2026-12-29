@@ -2359,7 +2359,7 @@
 
             <!-- MODAL DE PRÉVIA DO CHAT PÚBLICO -->
             <div id="chatPreviewModal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-slate-900/70 backdrop-blur-sm p-4">
-                <div class="relative w-full max-w-2xl h-[75vh] max-h-[640px] min-w-[320px] min-h-[400px] resize overflow-hidden shadow-2xl rounded-2xl bg-white" style="max-width: 95vw; max-height: 95vh;">
+                <div class="relative w-full max-w-[540px] h-[75vh] max-h-[640px] min-w-[320px] min-h-[400px] resize overflow-hidden shadow-2xl rounded-2xl bg-white" style="max-width: 95vw; max-height: 95vh;">
                     <button type="button" onclick="closeChatPopup()" class="absolute top-2 right-2 z-10 bg-white text-slate-600 hover:text-slate-900 rounded-full p-1.5 shadow-lg border border-slate-200">
                         <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" /></svg>
                     </button>
