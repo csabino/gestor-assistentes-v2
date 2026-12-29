@@ -103,13 +103,15 @@
 
         marked.setOptions({ gfm: true, breaks: true });
 
-        // Identidade anônima do visitante - gerada uma vez, guardada no navegador. É isso que
-        // permite o histórico/agendamento/registro no Omni persistirem entre recarregamentos.
+        // Identidade anônima do visitante - guardada em sessionStorage (não localStorage) de
+        // proposito: sobrevive a um F5 na mesma aba, mas some ao fechar a aba/janela - assim a
+        // conversa recomeca do zero sozinha na proxima vez, sem precisar de palavra-chave nem de
+        // um conceito de "chamado" pra encerrar.
         function getVisitorId() {
-            let id = localStorage.getItem('chat_visitor_id');
+            let id = sessionStorage.getItem('chat_visitor_id');
             if (!id) {
                 id = (crypto.randomUUID ? crypto.randomUUID() : (Date.now() + '-' + Math.random().toString(36).slice(2)));
-                localStorage.setItem('chat_visitor_id', id);
+                sessionStorage.setItem('chat_visitor_id', id);
             }
             return id;
         }
