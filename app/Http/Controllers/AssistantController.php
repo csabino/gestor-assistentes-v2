@@ -2861,27 +2861,365 @@ class AssistantController extends Controller
         return $this->chat($request);
     }
 
+    /**
+     * Chat embutível do site - paralelo ao fluxo de WhatsApp (webhook()), reusando os mesmos
+     * métodos WhatsApp-agnósticos (buildSystemPromptWithKnowledge, callAiApi, processAppointmentTag,
+     * sendToOmni, getMainMenuChoices) pra dar paridade de funcionalidade (agendamento, registro no
+     * Omni, menu, pesquisa de satisfação) sem tocar em NADA do webhook()/sendWhatsappMessage().
+     * Identidade do visitante: UUID anônimo gerado no navegador (localStorage), prefixado "web:"
+     * aqui pra nunca colidir com um telefone de WhatsApp de verdade nas mesmas tabelas.
+     */
     private function chat(Request $request)
     {
         $assistantId = $request->input('assistant_id');
         $this->configureTimezone($assistantId);
+        $this->ensureChatMessagesTableExists();
+        $this->ensureAppointmentsTableExists();
+
         try {
             $assistant = Assistant::find($assistantId);
             if (!$assistant) {
                 return response()->json(['reply' => '⚠️ Assistente não encontrado.']);
             }
 
-            $userMessage = (string)$request->input('message');
-            $history = $request->input('history', []);
-            if (!is_array($history)) $history = [];
-            $history = array_slice($history, -12);
+            $assistantStatus = $assistant->status ?? ($assistant->is_active ? 'active' : 'inactive');
+            if ($assistantStatus === 'inactive') {
+                return response()->json(['reply' => 'Este assistente não está disponível no momento.']);
+            }
+            if ($assistantStatus === 'maintenance' && !$assistant->is_test_harness) {
+                return response()->json(['reply' => 'Este assistente está em manutenção no momento. Pedimos desculpas pelo transtorno, tente novamente mais tarde.']);
+            }
+
+            $userMessage = trim((string) $request->input('message'));
+            $visitorId = trim((string) $request->input('visitor_id'));
+            if (empty($visitorId)) {
+                return response()->json(['reply' => '⚠️ Sessão inválida, recarregue a página.']);
+            }
+            if (empty($userMessage)) {
+                return response()->json(['reply' => 'Pode repetir? Não recebi nenhuma mensagem.']);
+            }
+
+            $visitorKey = 'web:' . $visitorId;
+            $nowFormatted = now()->toDateTimeString();
+
+            $displayName = WaContactName::where('assistant_id', $assistant->id)->where('phone_number', $visitorKey)->value('name') ?: 'Visitante do Site';
+
+            // PESQUISA PENDENTE: mesma regra do WhatsApp - se o visitante acabou de ser convidado a
+            // responder uma pesquisa, ou já está respondendo uma, essa mensagem é a resposta atual.
+            $pendingSurveyResponse = SurveyResponse::where('assistant_id', $assistant->id)
+                ->where('phone_number', $visitorKey)
+                ->whereIn('status', ['awaiting_confirmation', 'in_progress'])
+                ->latest('id')
+                ->first();
+
+            if ($pendingSurveyResponse) {
+                $reply = $pendingSurveyResponse->status === 'awaiting_confirmation'
+                    ? $this->handleChatSurveyConfirmation($assistant, $pendingSurveyResponse, $userMessage)
+                    : $this->handleChatSurveyAnswer($assistant, $pendingSurveyResponse, $userMessage);
+
+                DB::table('chat_messages')->insert([
+                    ['assistant_id' => $assistant->id, 'phone_number' => $visitorKey, 'role' => 'user', 'content' => $userMessage, 'created_at' => $nowFormatted, 'updated_at' => $nowFormatted],
+                    ['assistant_id' => $assistant->id, 'phone_number' => $visitorKey, 'role' => 'assistant', 'content' => $reply, 'created_at' => $nowFormatted, 'updated_at' => $nowFormatted],
+                ]);
+
+                return response()->json(['reply' => $reply]);
+            }
+
+            $omniInputRes = $this->sendToOmni($userMessage, $displayName !== 'Visitante do Site' ? $displayName : $visitorKey, 'input', $visitorKey, $assistant->id);
+
+            $omniUserName = null;
+            if (!empty($omniInputRes) && is_array($omniInputRes)) {
+                $omniUserName = $omniInputRes['user_name'] ?? null;
+            } elseif (is_string($omniInputRes)) {
+                $omniUserName = json_decode($omniInputRes, true)['user_name'] ?? null;
+            }
+            if (!empty($omniUserName) && !preg_match('/^[0-9]+$/', trim($omniUserName))) {
+                $displayName = trim($omniUserName);
+            }
+
+            // Histórico persistido no servidor (não confia mais num array mandado pelo navegador,
+            // que se perdia a cada recarregamento de página).
+            $contextLimit = (int) ($assistant->context_limit ?? 12);
+            $historyRecords = DB::table('chat_messages')
+                ->where('assistant_id', $assistant->id)
+                ->where('phone_number', $visitorKey)
+                ->orderBy('id', 'desc')
+                ->limit($contextLimit)
+                ->get()
+                ->reverse();
+
+            $history = [];
+            foreach ($historyRecords as $msg) {
+                $history[] = ['role' => $msg->role, 'content' => $msg->content];
+            }
 
             $systemPrompt = $this->buildSystemPromptWithKnowledge($assistant);
-            $response = $this->callAiApi($assistant, $systemPrompt, $userMessage, $history);
+            $aiReply = $this->callAiApi($assistant, $systemPrompt, $userMessage, $history);
 
-            return response()->json(['reply' => $response]);
+            $nameForReplace = ($displayName !== 'Visitante do Site') ? $displayName : 'Visitante';
+            $aiReply = str_replace(['#NOME#', '[NOME]', '[Nome do Cliente]'], $nameForReplace, $aiReply);
+            // O chat do site não gera protocolo próprio nesta primeira versão - remove qualquer
+            // placeholder de protocolo que a IA ainda tente inserir (regra pensada pro WhatsApp).
+            $aiReply = str_replace(['#PROTOCOLO#', '[PROTOCOLO]', '[Número do Protocolo]'], '', $aiReply);
+            $aiReply = preg_replace('/🎫\s*\*?Protocolo:\*?\s*\d*\n*/i', '', $aiReply);
+
+            // AGENDAMENTO: reusa processAppointmentTag() tal e qual - não manda WhatsApp, só mexe em
+            // texto/banco/Google Calendar, então dá paridade total de agendar/cancelar/reagendar.
+            $aiReply = $this->processAppointmentTag($assistant, $aiReply, $displayName, $visitorKey);
+
+            // MENU PRINCIPAL: vira estrutura pro front renderizar botões de verdade, em vez de texto.
+            $menuOptions = null;
+            if (preg_match('/\[MENU_PRINCIPAL\]/i', $aiReply)) {
+                $aiReply = trim(preg_replace('/\[MENU_PRINCIPAL\]/i', '', $aiReply));
+                $menuOptions = array_map(function ($choice) {
+                    $parts = explode('|', $choice);
+                    return ['title' => $parts[0] ?? '', 'description' => $parts[2] ?? ''];
+                }, $this->getMainMenuChoices());
+            }
+
+            // ENCERRAMENTO + oferta de pesquisa: mesma decisão do webhook(), reimplementada aqui (não
+            // é um método separado lá, então replico em vez de mexer no webhook()).
+            if (preg_match('/\[ENCERRAMENTO\]/i', $aiReply)) {
+                $aiReply = trim(preg_replace('/\[ENCERRAMENTO\]/i', '', $aiReply));
+
+                $candidateSurvey = Survey::where('assistant_id', $assistant->id)->where('is_active', true)->first();
+                if ($candidateSurvey) {
+                    $hasPendingSurvey = SurveyResponse::where('assistant_id', $assistant->id)
+                        ->where('phone_number', $visitorKey)
+                        ->where('survey_id', $candidateSurvey->id)
+                        ->whereIn('status', ['awaiting_confirmation', 'in_progress'])
+                        ->exists();
+
+                    if (!$hasPendingSurvey) {
+                        SurveyResponse::create([
+                            'assistant_id' => $assistant->id,
+                            'survey_id' => $candidateSurvey->id,
+                            'phone_number' => $visitorKey,
+                            'client_name' => $displayName,
+                            'status' => 'awaiting_confirmation',
+                        ]);
+                        $aiReply = trim($aiReply . "\n\nAntes de finalizarmos, você poderia nos ajudar respondendo uma breve pesquisa de satisfação, bem rapidinha, aqui mesmo?");
+                        $menuOptions = null;
+                    }
+                }
+            }
+
+            $this->sendToOmni($aiReply, $displayName !== 'Visitante do Site' ? $displayName : $visitorKey, 'output', $visitorKey, $assistant->id);
+
+            DB::table('chat_messages')->insert([
+                ['assistant_id' => $assistant->id, 'phone_number' => $visitorKey, 'role' => 'user', 'content' => $userMessage, 'created_at' => $nowFormatted, 'updated_at' => $nowFormatted],
+                ['assistant_id' => $assistant->id, 'phone_number' => $visitorKey, 'role' => 'assistant', 'content' => $aiReply, 'created_at' => $nowFormatted, 'updated_at' => $nowFormatted],
+            ]);
+
+            if ($displayName !== 'Visitante do Site') {
+                WaContactName::updateOrCreate(['assistant_id' => $assistant->id, 'phone_number' => $visitorKey], ['name' => $displayName]);
+            }
+
+            return response()->json(['reply' => $aiReply, 'menu' => $menuOptions]);
         } catch (\Throwable $e) {
+            Log::error('Erro no chat do site: ' . $e->getMessage());
             return response()->json(['reply' => '⚠️ Erro no Chat: ' . $e->getMessage()], 200);
+        }
+    }
+
+    /**
+     * Devolve o histórico já salvo desse visitante (hidrata a tela ao recarregar a página - sem
+     * isso, o chat pareceria "esquecer" a conversa toda vez que o navegador é recarregado).
+     */
+    public function chatWidgetHistory(Request $request, $id)
+    {
+        $assistant = Assistant::find($id);
+        if (!$assistant) {
+            return response()->json(['messages' => []]);
+        }
+
+        $this->ensureChatMessagesTableExists();
+
+        $visitorId = trim((string) $request->query('visitor_id'));
+        if (empty($visitorId)) {
+            return response()->json(['messages' => []]);
+        }
+
+        $visitorKey = 'web:' . $visitorId;
+        $contextLimit = (int) ($assistant->context_limit ?? 12);
+
+        $messages = DB::table('chat_messages')
+            ->where('assistant_id', $assistant->id)
+            ->where('phone_number', $visitorKey)
+            ->orderBy('id', 'desc')
+            ->limit($contextLimit)
+            ->get(['role', 'content'])
+            ->reverse()
+            ->values();
+
+        return response()->json(['messages' => $messages]);
+    }
+
+    /**
+     * Transcreve um áudio gravado no navegador (botão de microfone) usando o mesmo AudioService
+     * (Whisper) já usado pro áudio de WhatsApp - devolve só o texto, que o front manda pelo fluxo
+     * normal de /chat/{id}/send, como se tivesse sido digitado.
+     */
+    public function chatWidgetTranscribe(Request $request, $id)
+    {
+        $assistant = Assistant::find($id);
+        if (!$assistant) {
+            return response()->json(['success' => false, 'message' => 'Assistente não encontrado.'], 404);
+        }
+
+        $audioFile = $request->file('audio');
+        if (!$audioFile) {
+            return response()->json(['success' => false, 'message' => 'Nenhum áudio recebido.'], 422);
+        }
+
+        $apiKey = trim($assistant->openai_api_key ?? '');
+        if (empty($apiKey)) {
+            return response()->json(['success' => false, 'message' => 'Transcrição de áudio não está configurada para este assistente.'], 422);
+        }
+
+        $audioService = new \App\Services\AudioService();
+        $text = $audioService->transcribeAudio($audioFile->getRealPath(), $apiKey);
+
+        if ($text === null || trim($text) === '') {
+            return response()->json(['success' => false, 'message' => 'Não foi possível transcrever o áudio. Tente novamente.'], 422);
+        }
+
+        return response()->json(['success' => true, 'text' => trim($text)]);
+    }
+
+    /**
+     * Versão do handleSurveyAnswer() pro chat do site - idêntica na lógica (mesmas tabelas, mesmo
+     * casamento de resposta), mas RETORNA o texto em vez de mandar via sendWhatsappMessage (o chat
+     * precisa da resposta na mesma requisição HTTP, não via API externa de envio).
+     */
+    private function handleChatSurveyAnswer(Assistant $assistant, SurveyResponse $surveyResponse, string $userMessage): string
+    {
+        $pushName = $surveyResponse->client_name ?: $surveyResponse->phone_number;
+        $this->sendToOmni($userMessage, $pushName, 'input', $surveyResponse->phone_number, $assistant->id);
+
+        $question = $surveyResponse->currentQuestion;
+        if (!$question) {
+            $surveyResponse->update(['status' => 'completed', 'completed_at' => now()]);
+            return 'Pesquisa encerrada. Obrigado!';
+        }
+
+        $answerText = trim($userMessage);
+
+        if ($question->type === 'multiple_choice') {
+            $options = $question->options;
+            if (preg_match('/^\s*(\d+)\s*$/', $answerText, $m)) {
+                $option = $options->get(((int) $m[1]) - 1);
+                if ($option) $answerText = $option->option_text;
+            } else {
+                $normalizedAnswer = mb_strtolower(trim($answerText));
+                $matchedOption = null;
+                foreach ($options as $option) {
+                    if (mb_strtolower(trim($option->option_text)) === $normalizedAnswer) {
+                        $matchedOption = $option;
+                        break;
+                    }
+                }
+                if (!$matchedOption) {
+                    $sortedOptions = $options->sortByDesc(fn($o) => mb_strlen($o->option_text));
+                    foreach ($sortedOptions as $option) {
+                        $optionText = mb_strtolower(trim($option->option_text));
+                        if ($optionText !== '' && mb_stripos($normalizedAnswer, $optionText) !== false) {
+                            $matchedOption = $option;
+                            break;
+                        }
+                    }
+                }
+                if ($matchedOption) {
+                    $answerText = $matchedOption->option_text;
+                }
+            }
+        }
+
+        SurveyResponseAnswer::create([
+            'survey_response_id' => $surveyResponse->id,
+            'survey_question_id' => $question->id,
+            'answer_text' => $answerText,
+        ]);
+
+        $nextQuestion = $question->survey->questions()->where('sort_order', '>', $question->sort_order)->first();
+
+        if ($nextQuestion) {
+            $surveyResponse->update(['current_question_id' => $nextQuestion->id]);
+            $nextMsg = $this->buildSurveyQuestionMessage($nextQuestion);
+            $this->sendToOmni($nextMsg, $pushName, 'output', $surveyResponse->phone_number, $assistant->id);
+            return $nextMsg;
+        }
+
+        $surveyResponse->update(['status' => 'completed', 'completed_at' => now(), 'current_question_id' => null]);
+        $thanksMsg = 'Muito obrigado por responder nossa pesquisa! 🙏 Sua opinião é muito importante pra gente.';
+        $this->sendToOmni($thanksMsg, $pushName, 'output', $surveyResponse->phone_number, $assistant->id);
+
+        $closing = $this->buildChatAiGeneratedClosing(
+            $assistant,
+            $surveyResponse->phone_number,
+            $pushName,
+            '[SISTEMA: o cliente acabou de concluir a pesquisa de opinião - ela já foi respondida agora mesmo aqui no chat. Finalize o atendimento agora, seguindo estritamente as suas instruções de encerramento. Não pergunte mais nada, não ofereça nenhuma pesquisa e NÃO inclua nenhuma tag de pesquisa entre colchetes na sua resposta - isso já foi feito.]'
+        );
+
+        return trim($thanksMsg . "\n\n" . $closing);
+    }
+
+    /**
+     * Versão do handleSurveyConfirmation() pro chat do site - mesma lógica, retorna texto em vez de
+     * mandar via WhatsApp.
+     */
+    private function handleChatSurveyConfirmation(Assistant $assistant, SurveyResponse $pending, string $userMessage): string
+    {
+        $pushName = $pending->client_name ?: $pending->phone_number;
+        $this->sendToOmni($userMessage, $pushName, 'input', $pending->phone_number, $assistant->id);
+
+        $normalizedMessage = trim($userMessage);
+        $hasNegative = (bool) preg_match('/\b(não|nao|num|agora não|depois|não posso)\b/iu', $normalizedMessage);
+        $hasAffirmative = (bool) preg_match('/\b(sim|s|quero|claro|pode|ok|okay|beleza|bora|vamos|topo|aceito|com certeza)\b/iu', $normalizedMessage);
+        $accepted = $hasAffirmative && !$hasNegative;
+        $survey = $pending->survey;
+        $firstQuestion = $survey ? $survey->questions()->first() : null;
+
+        if ($accepted && $firstQuestion) {
+            $pending->update(['status' => 'in_progress', 'current_question_id' => $firstQuestion->id]);
+            $questionMsg = $this->buildSurveyQuestionMessage($firstQuestion);
+            $this->sendToOmni($questionMsg, $pushName, 'output', $pending->phone_number, $assistant->id);
+            return $questionMsg;
+        }
+
+        $pending->update(['status' => 'declined', 'completed_at' => now()]);
+        return $this->buildChatAiGeneratedClosing(
+            $assistant,
+            $pending->phone_number,
+            $pushName,
+            '[SISTEMA: o cliente respondeu que não quer (ou não respondeu claramente) à oferta da pesquisa de opinião. Finalize o atendimento agora, seguindo estritamente as suas instruções de encerramento. Não pergunte mais nada e não ofereça nenhuma pesquisa de novo.]'
+        );
+    }
+
+    /**
+     * Versão do sendAiGeneratedClosing() pro chat do site - mesma lógica (pede a própria IA gerar o
+     * texto de encerramento configurado nela, que é o que o Omni reconhece pra fechar o chamado),
+     * mas retorna o texto limpo em vez de mandar via WhatsApp.
+     */
+    private function buildChatAiGeneratedClosing(Assistant $assistant, string $phone, ?string $pushName, string $instructionNote): string
+    {
+        try {
+            $systemPrompt = $this->buildSystemPromptWithKnowledge($assistant);
+            $closingReply = $this->callAiApi($assistant, $systemPrompt, $instructionNote);
+
+            $this->sendToOmni($closingReply, $pushName ?: $phone, 'output', $phone, $assistant->id);
+
+            $cleaned = trim(preg_replace('/\[MENU_PRINCIPAL\]/i', '', $closingReply));
+            $cleaned = trim(preg_replace('/\[ENCERRAMENTO\]/i', '', $cleaned));
+            foreach (Survey::where('assistant_id', $assistant->id)->where('is_active', true)->get() as $s) {
+                $cleaned = trim(preg_replace('/\[' . preg_quote($s->tag, '/') . '\]/i', '', $cleaned));
+            }
+            $cleaned = trim(preg_replace('/\n?[^\n]*\[[^\]]*pesquisa[^\]]*\]\([^\)]+\)[^\n]*/iu', '', $cleaned));
+
+            return $cleaned;
+        } catch (\Throwable $e) {
+            Log::error('Erro ao gerar mensagem de encerramento via IA (chat do site): ' . $e->getMessage());
+            return 'Agradecemos por entrar em contato. Se precisar de mais alguma coisa, estamos à disposição!';
         }
     }
 

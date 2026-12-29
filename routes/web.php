@@ -92,6 +92,8 @@ Route::post('/omni/send', [OmniController::class, 'forwardToOmni'])
 // Widget de chat de teste: página pública compartilhável (link "Abrir chat"/"Copiar link"), sem login.
 Route::get('/chat/{id}', [AssistantController::class, 'showChatWidget']);
 Route::post('/chat/{id}/send', [AssistantController::class, 'chatWidgetSend']);
+Route::get('/chat/{id}/history', [AssistantController::class, 'chatWidgetHistory']);
+Route::post('/chat/{id}/transcribe', [AssistantController::class, 'chatWidgetTranscribe']);
 
 // Arquivos públicos (logotipo, fundo do login, anexos enviados a contatos externos via WhatsApp/Google Calendar), sem login.
 Route::get('/files/{path}', [AssistantController::class, 'servePublicFileRoute'])->where('path', '.*');
