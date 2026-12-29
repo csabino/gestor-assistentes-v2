@@ -17,8 +17,6 @@
         .chat-content a { color: #4f46e5; text-decoration: underline; font-weight: 600; word-break: break-all; }
         .menu-chip { transition: background-color .15s, border-color .15s; }
         .menu-chip:hover { background-color: #eef2ff; border-color: #a5b4fc; }
-        #mic-btn.recording { background-color: #dc2626; }
-        #mic-btn.recording:hover { background-color: #b91c1c; }
     </style>
 </head>
 @php
@@ -33,6 +31,9 @@
     <header class="shrink-0 p-4 bg-white border-b border-gray-200 shadow-sm flex justify-between items-center z-10">
         <h1 class="text-base font-bold text-indigo-600 truncate">Chat com {{ $assistant->name }}</h1>
         <a href="/" id="back-to-panel-link" class="px-3 py-1.5 bg-gray-200 hover:bg-gray-300 rounded-lg text-xs font-medium transition text-gray-700 shrink-0">Voltar ao Painel</a>
+        <button type="button" id="close-popup-btn" title="Fechar" class="hidden text-gray-400 hover:text-gray-700 p-1.5 rounded-lg hover:bg-gray-100 transition shrink-0">
+            <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" /></svg>
+        </button>
     </header>
 
     <!-- MIOLO COM SCROLL -->
@@ -42,12 +43,16 @@
     <footer class="shrink-0 p-4 bg-white border-t border-gray-200 z-10">
         <form id="chat-form" class="flex gap-2">
             <input type="text" id="chat-input" placeholder="Digite sua mensagem..." required
-                class="flex-1 bg-gray-50 border border-gray-300 rounded-lg px-4 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-800">
+                class="flex-1 bg-gray-50 border border-gray-300 rounded-lg px-4 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-800 disabled:bg-gray-100 disabled:text-gray-400">
             <button type="button" id="mic-btn" title="Falar em vez de digitar"
-                class="bg-gray-200 hover:bg-gray-300 text-gray-700 px-3 py-2 rounded-lg transition shrink-0">
-                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.8" stroke="currentColor" class="w-5 h-5">
+                class="bg-gray-200 hover:bg-gray-300 text-gray-700 w-11 h-11 flex items-center justify-center rounded-lg transition shrink-0 disabled:opacity-60">
+                <svg id="mic-icon" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.8" stroke="currentColor" class="w-5 h-5">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M12 18.75a6 6 0 006-6v-1.5m-6 7.5a6 6 0 01-6-6v-1.5m6 7.5v3.75m-3.75 0h7.5M12 15.75a3 3 0 01-3-3V4.5a3 3 0 116 0v8.25a3 3 0 01-3 3z" />
                 </svg>
+                <span id="recording-indicator" class="hidden relative flex h-3 w-3">
+                    <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-red-400 opacity-75"></span>
+                    <span class="relative inline-flex rounded-full h-3 w-3 bg-red-600"></span>
+                </span>
             </button>
             <button type="submit" id="send-btn"
                 class="bg-indigo-600 hover:bg-indigo-700 text-white px-6 py-2 rounded-lg font-semibold transition">Enviar</button>
@@ -65,9 +70,17 @@
             document.body.classList.remove('sm:p-6');
             document.body.style.padding = '0';
             const widgetBox = document.getElementById('chat-widget-box');
+            widgetBox.style.width = '100%';
+            widgetBox.style.height = '100%';
             widgetBox.style.maxWidth = 'none';
             widgetBox.style.maxHeight = 'none';
             widgetBox.style.borderRadius = '0';
+
+            const closeBtn = document.getElementById('close-popup-btn');
+            closeBtn.classList.remove('hidden');
+            closeBtn.addEventListener('click', function() {
+                try { window.parent.closeChatPopup(); } catch (e) {}
+            });
         }
 
         const assistantId = "{{ $assistant->id }}";
@@ -76,6 +89,8 @@
         const chatInput = document.getElementById('chat-input');
         const sendBtn = document.getElementById('send-btn');
         const micBtn = document.getElementById('mic-btn');
+        const micIcon = document.getElementById('mic-icon');
+        const recordingIndicator = document.getElementById('recording-indicator');
 
         marked.setOptions({ gfm: true, breaks: true });
 
@@ -175,6 +190,12 @@
 
         chatForm.addEventListener('submit', function(e) {
             e.preventDefault();
+
+            if (mediaRecorder && mediaRecorder.state === 'recording') {
+                mediaRecorder.stop();
+                return;
+            }
+
             const messageText = chatInput.value.trim();
             if (messageText) sendMessage(messageText);
         });
@@ -195,15 +216,23 @@
         })();
 
         // Microfone: grava um áudio curto, manda pro servidor transcrever (Whisper), e envia o
-        // texto resultante pelo fluxo normal de mensagem - como se tivesse sido digitado.
+        // texto resultante pelo fluxo normal de mensagem - como se tivesse sido digitado. Enquanto
+        // grava, o botão do microfone vira só um indicador (não é mais clicável) e quem para a
+        // gravação e manda é o próprio botão "Enviar" - fica mais intuitivo que clicar de novo no
+        // mesmo ícone de microfone.
         let mediaRecorder = null;
         let audioChunks = [];
 
+        function setRecordingUi(isRecording) {
+            micIcon.classList.toggle('hidden', isRecording);
+            recordingIndicator.classList.toggle('hidden', !isRecording);
+            micBtn.disabled = isRecording;
+            chatInput.disabled = isRecording;
+            chatInput.placeholder = isRecording ? 'Gravando áudio... toque em Enviar para finalizar' : 'Digite sua mensagem...';
+        }
+
         micBtn.addEventListener('click', async function() {
-            if (mediaRecorder && mediaRecorder.state === 'recording') {
-                mediaRecorder.stop();
-                return;
-            }
+            if (mediaRecorder && mediaRecorder.state === 'recording') return;
 
             try {
                 const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -213,8 +242,7 @@
                 mediaRecorder.addEventListener('dataavailable', e => audioChunks.push(e.data));
                 mediaRecorder.addEventListener('stop', async function() {
                     stream.getTracks().forEach(t => t.stop());
-                    micBtn.classList.remove('recording');
-                    micBtn.disabled = true;
+                    setRecordingUi(false);
 
                     const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
                     const formData = new FormData();
@@ -234,13 +262,11 @@
                         }
                     } catch (e) {
                         appendMessage('assistant', '⚠️ Erro de conexão ao transcrever o áudio.');
-                    } finally {
-                        micBtn.disabled = false;
                     }
                 });
 
                 mediaRecorder.start();
-                micBtn.classList.add('recording');
+                setRecordingUi(true);
             } catch (e) {
                 appendMessage('assistant', '⚠️ Não foi possível acessar o microfone. Verifique a permissão do navegador.');
             }
